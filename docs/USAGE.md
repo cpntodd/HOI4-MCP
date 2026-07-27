@@ -95,6 +95,50 @@ record_mistake(
 | `generate_province_rgb` | Unused RGB colors | `definition_csv_path` |
 | `set_mod_path` | Switch mod at runtime | `mod_path`, `auto_detect` |
 
+### Fuzzy Editing
+
+| Tool | Purpose | Key Parameters |
+|------|---------|---------------|
+| `fuzzy_edit` | 9-strategy fuzzy replace | `file_path`, `old_string`, `new_string`, `replace_all`, `dry_run` |
+
+**Example:**
+```
+fuzzy_edit(
+    file_path="common/national_focus/mymod.txt",
+    old_string="completion_reward = {\n    add_political_power = 100\n}",
+    new_string="completion_reward = {\n    add_political_power = 150\n}",
+    dry_run=true
+)
+  ->  Shows what would change before writing
+```
+
+### Skills (Progressive Disclosure)
+
+| Tool | Purpose | Key Parameters |
+|------|---------|---------------|
+| `skill` | Load domain skill instructions | `name` (empty = list all) |
+
+**Example:**
+```
+skill(name="hoi4-focus-trees")
+  ->  Loads complete focus tree design guide
+
+skill(name="")
+  ->  Lists all available skills with descriptions
+```
+
+### Loop Status
+
+| Tool | Purpose | Key Parameters |
+|------|---------|---------------|
+| `get_loop_status` | Autonomous validation loop state | `workspace_path` |
+
+### Server Diagnostics
+
+| Tool | Purpose | Key Parameters |
+|------|---------|---------------|
+| `get_server_info` | Server identity and version info | _(none)_ |
+
 ### Session Review
 
 | Tool | Purpose | Key Parameters |

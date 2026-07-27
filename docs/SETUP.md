@@ -67,6 +67,95 @@ Ask your AI agent: *"List the active learned rules"* — if it returns 14 seed r
 
 ---
 
+## Windows Setup
+
+### Prerequisites
+- **Python 3.10+** from [python.org](https://www.python.org/downloads/) — ensure "Add Python to PATH" is checked during installation.
+- **HOI4 game install** (Steam or Microsoft Store).
+- **VS Code** (or Codex desktop app, or any MCP-capable editor).
+
+### Automated Setup (PowerShell)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup.ps1
+```
+
+This PowerShell script mirrors `setup.sh` — it finds your Python installation, installs the `hoi4-mcp-server` package in editable mode, auto-detects your Steam HOI4 path, and optionally builds the vanilla database.
+
+### Manual Setup
+
+```powershell
+cd C:\path\to\HOI4-MCP\hoi4-mcp-server
+pip install -e .
+```
+
+If `pip` is not on your PATH, use the Python launcher:
+
+```powershell
+py -m pip install -e .
+```
+
+### Build the Vanilla Database
+
+```powershell
+index-vanilla --vanilla-path "C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV"
+```
+
+If `index-vanilla` is not on your PATH:
+
+```powershell
+py -m hoi4_mcp.db.vanilla_index --vanilla-path "C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV"
+```
+
+### Configure VS Code (Windows)
+
+Create `%APPDATA%\Code\User\mcp.json`:
+
+```json
+{
+  "servers": {
+    "hoi4-modder": {
+      "type": "stdio",
+      "command": "C:\\path\\to\\HOI4-MCP\\hoi4-mcp-server\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m", "hoi4_mcp.server",
+        "--vanilla-db", "%USERPROFILE%\\.hoi4_mcp\\vanilla.db",
+        "--auto-detect-mod"
+      ]
+    }
+  }
+}
+```
+
+**If you installed without a virtual environment**, use `py` as the command:
+
+```json
+{
+  "servers": {
+    "hoi4-modder": {
+      "type": "stdio",
+      "command": "py",
+      "args": [
+        "-m", "hoi4_mcp.server",
+        "--vanilla-db", "%USERPROFILE%\\.hoi4_mcp\\vanilla.db",
+        "--auto-detect-mod"
+      ]
+    }
+  }
+}
+```
+
+### Environment Variables (Windows)
+
+```powershell
+$env:HOI4_MOD_PATH = "C:\Users\YourName\Documents\Paradox Interactive\Hearts of Iron IV\mod\MyMod"
+$env:HOI4_VANILLA_DB = "$env:USERPROFILE\.hoi4_mcp\vanilla.db"
+```
+
+Add these to your PowerShell profile (`$PROFILE`) for persistence, or set them as system environment variables via System Properties.
+
+---
+
 ## Detailed Setup
 
 ### CLI Flags Reference
@@ -113,6 +202,44 @@ For mod-specific workspaces, create `.vscode/mcp.json` in your mod's root:
 ```
 
 Workspace configs override the user-level config for that specific project.
+
+### Codex Configuration (REC-002)
+
+If you use the [Codex](https://github.com/openai/codex) desktop app, CLI, or IDE integration, configure the MCP server via `.codex/config.toml`. Codex supports three config layers — project-scoped (`.codex/config.toml` in your mod repo), user-level (`~/.codex/config.toml`), and global.
+
+**Project-scoped `.codex/config.toml` (recommended):**
+
+```toml
+[mcp_servers.hoi4_modder]
+command = "/absolute/path/to/hoi4-mcp-server/.venv/bin/python"
+cwd = "/absolute/path/to/hoi4-mcp-server"
+args = [
+    "-m", "hoi4_mcp.server",
+    "--vanilla-db", "~/.hoi4_mcp/vanilla.db",
+    "--auto-detect-mod",
+]
+```
+
+On Windows, use the virtual environment Python:
+
+```toml
+[mcp_servers.hoi4_modder]
+command = "C:\\path\\to\\HOI4-MCP\\hoi4-mcp-server\\.venv\\Scripts\\python.exe"
+cwd = "C:\\path\\to\\HOI4-MCP\\hoi4-mcp-server"
+args = [
+    "-m", "hoi4_mcp.server",
+    "--vanilla-db", "%USERPROFILE%\\.hoi4_mcp\\vanilla.db",
+    "--auto-detect-mod",
+]
+```
+
+Key differences from VS Code `mcp.json`:
+- Codex uses TOML format, not JSON.
+- The server key is `[mcp_servers.hoi4_modder]` (underscores, not hyphens).
+- An explicit `cwd` is recommended for reliable module resolution.
+- The `type` field is not needed — Codex infers `stdio` transport.
+
+Place this file in your mod's repository root to scope the server to that project only. Omit the file (or set an empty `command`) to disable the server for untrusted workspaces.
 
 ### Switching Mods at Runtime
 
@@ -163,6 +290,26 @@ The agent responds to the following slash commands:
 5. Exports updated rules for team sharing
 
 If no new lessons are found, the agent responds: **"Nothing to do here."**
+
+---
+
+## Tested Versions (REC-003)
+
+For reproducible installations, pin your dependencies to these tested versions using the provided constraints file:
+
+```bash
+pip install -c constraints.txt -e .
+```
+
+| Package | Tested Version | Notes |
+|---------|---------------|-------|
+| Python | 3.13.5 | 3.10+ supported |
+| mcp (MCP SDK) | 1.28.1 | FastMCP server framework |
+| PyYAML | 6.0.3 | YML localisation parsing |
+| pytest | 9.1.1 | Test runner (dev only) |
+| hoi4-mcp-server | 0.1.0 | This package |
+
+The `constraints.txt` file in `hoi4-mcp-server/` is regenerated when dependencies are updated. CI runs against these exact versions. If you encounter issues with newer dependency versions, fall back to the constraints file and report the incompatibility.
 
 ---
 

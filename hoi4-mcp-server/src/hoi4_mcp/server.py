@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any
 
@@ -156,7 +158,15 @@ class ServerConfig:
 def create_hoi4_server(config: ServerConfig) -> FastMCP:
     """Create and configure the HOI4 MCP server."""
     
+    try:
+        _hoi4_version = pkg_version("hoi4-mcp-server")
+    except Exception:
+        _hoi4_version = "0.0.0"
     server = FastMCP("hoi4-modding-server")
+    # FastMCP does not expose version; set it on the underlying MCPServer
+    # so the MCP initialize handshake reports the HOI4-MCP version, not
+    # the MCP SDK version (REC-005).
+    server._mcp_server.version = _hoi4_version
 
     # Mutable state so set_mod_path can dynamically switch mods (GAP-004)
     _state: dict[str, Any] = {
@@ -1639,6 +1649,34 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
                 "state_path": str(LoopState.path_for(workspace_path)),
             }, indent=2)
         )]
+
+    # -----------------------------------------------------------------------
+    # Tool: get_server_info (REC-005 — server identity and diagnostics)
+    # -----------------------------------------------------------------------
+    @server.tool()
+    async def get_server_info() -> list[TextContent]:
+        """Returns HOI4-MCP server identity and diagnostic information.
+
+        Reports the HOI4-MCP package version, MCP SDK version, Python version,
+        and configured paths. Useful for bug reports, compatibility checks,
+        and verifying the correct server build is deployed.
+        """
+        try:
+            mcp_sdk_ver = pkg_version("mcp")
+        except Exception:
+            mcp_sdk_ver = "unknown"
+
+        info: dict[str, Any] = {
+            "server_name": "hoi4-modding-server",
+            "hoi4_mcp_version": _hoi4_version,
+            "mcp_sdk_version": mcp_sdk_ver,
+            "python_version": sys.version.split()[0],
+            "python_full_version": sys.version,
+            "mod_path": str(_state["mod_path"]) if _state["mod_path"] else None,
+            "vanilla_db_path": str(config.vanilla_db_path) if config.vanilla_db_path else None,
+            "has_mod": _has_mod(),
+        }
+        return [TextContent(type="text", text=json.dumps(info, indent=2))]
 
     # -----------------------------------------------------------------------
     # Resources

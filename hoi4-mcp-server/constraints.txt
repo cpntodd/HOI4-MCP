@@ -1,0 +1,13 @@
+# HOI4-MCP tested dependency versions (REC-003).
+# These are the versions used in CI and known to work together.
+# Pin your environment to these for reproducible installs:
+#
+#   pip install -c constraints.txt -e .
+#
+# Generated: 2026-07-27
+# Python:     3.13.5
+# Platform:   Debian 13 (trixie), x86_64
+
+mcp==1.28.1
+pyyaml==6.0.3
+pytest==9.1.1
