@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..clausewitz.parser import parse_file, extract_ids, ParsedFile
+from ..clausewitz import definitions
+from ..clausewitz.parser import parse_file
 
 
 # ---------------------------------------------------------------------------
@@ -157,24 +158,14 @@ class ModIndexer:
                 if ns not in index.namespaces:
                     index.namespaces.append(ns)
 
-            # Extract events (country_event, news_event, unit_event)
-            for key, value in parsed.data.items():
-                if key in ("country_event", "news_event", "unit_event", 
-                           "state_event", "decision_event"):
-                    # Handle both single dict and list of dicts (I-4 fix)
-                    events_list = value if isinstance(value, list) else [value]
-                    for event_val in events_list:
-                        if isinstance(event_val, dict) and "id" in event_val:
-                            eid = str(event_val["id"])
-                            index.events[eid] = {
-                                "file": str(filepath.relative_to(self.mod_path)),
-                                "type": key,
-                                "title": str(event_val.get("title", "")),
-                                "is_triggered_only": event_val.get("is_triggered_only", "no") == "yes",
-                                "hide_window": event_val.get("hide_window", "no") == "yes",
-                            }
-                elif key == "add_namespace":
-                    pass  # Already handled
+            for kind, event in definitions.events(parsed.data):
+                index.events[str(event["id"])] = {
+                    "file": str(filepath.relative_to(self.mod_path)),
+                    "type": kind,
+                    "title": str(event.get("title", "")),
+                    "is_triggered_only": event.get("is_triggered_only") == "yes",
+                    "hide_window": event.get("hide_window") == "yes",
+                }
 
             if parsed.errors:
                 for err in parsed.errors:
@@ -186,40 +177,21 @@ class ModIndexer:
             parsed = parse_file(filepath)
             index.files_indexed += 1
 
-            for key, value in parsed.data.items():
-                if key == "focus_tree":
-                    if isinstance(value, dict):
-                        tree_id = value.get("id", filepath.stem)
-                        index.focus_trees[str(tree_id)] = {
-                            "file": str(filepath.relative_to(self.mod_path)),
-                            "country": value.get("country", {}),
-                        }
-
-                        # Extract individual focuses
-                        if "focus" in value:
-                            foci = value["focus"]
-                            if isinstance(foci, dict):
-                                fid = foci.get("id", "")
-                                if fid:
-                                    index.focuses[str(fid)] = {
-                                        "file": str(filepath.relative_to(self.mod_path)),
-                                        "tree": str(tree_id),
-                                        "x": foci.get("x", 0),
-                                        "y": foci.get("y", 0),
-                                        "prerequisite": foci.get("prerequisite", {}),
-                                        "mutually_exclusive": foci.get("mutually_exclusive", {}),
-                                    }
-                            elif isinstance(foci, list):
-                                for f in foci:
-                                    if isinstance(f, dict):
-                                        fid = f.get("id", "")
-                                        if fid:
-                                            index.focuses[str(fid)] = {
-                                                "file": str(filepath.relative_to(self.mod_path)),
-                                                "tree": str(tree_id),
-                                                "x": f.get("x", 0),
-                                                "y": f.get("y", 0),
-                                            }
+            relative_path = str(filepath.relative_to(self.mod_path))
+            for tree in definitions.blocks(parsed.data.get("focus_tree")):
+                index.focus_trees[str(tree.get("id", filepath.stem))] = {
+                    "file": relative_path,
+                    "country": tree.get("country", {}),
+                }
+            for tree_id, focus in definitions.focuses(parsed.data, filepath.stem):
+                index.focuses[str(focus["id"])] = {
+                    "file": relative_path,
+                    "tree": tree_id,
+                    "x": focus.get("x", 0),
+                    "y": focus.get("y", 0),
+                    "prerequisite": focus.get("prerequisite", {}),
+                    "mutually_exclusive": focus.get("mutually_exclusive", {}),
+                }
 
             if parsed.errors:
                 for err in parsed.errors:
@@ -248,19 +220,15 @@ class ModIndexer:
             parsed = parse_file(filepath)
             index.files_indexed += 1
 
-            for category_key, category_value in parsed.data.items():
-                if isinstance(category_value, dict):
-                    for idea_key, idea_value in category_value.items():
-                        if isinstance(idea_value, dict):
-                            entry = {
-                                "file": str(filepath.relative_to(self.mod_path)),
-                                "category": str(category_key),
-                            }
-                            if "picture" in idea_value:
-                                entry["picture"] = str(idea_value["picture"])
-                            if "slot" in idea_value:
-                                entry["slot"] = str(idea_value["slot"])
-                            index.ideas[str(idea_key)] = entry
+            for category, key, idea in definitions.ideas(parsed.data):
+                entry = {
+                    "file": str(filepath.relative_to(self.mod_path)),
+                    "category": category,
+                }
+                for field in ("picture", "slot"):
+                    if field in idea:
+                        entry[field] = str(idea[field])
+                index.ideas[key] = entry
 
     def _index_character_files(self, index: ModIndex) -> None:
         """Parse character files and extract character IDs."""

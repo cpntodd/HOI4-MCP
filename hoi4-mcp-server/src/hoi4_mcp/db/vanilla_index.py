@@ -12,6 +12,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from ..clausewitz import definitions
 from ..clausewitz.parser import parse_file
 
 
@@ -592,18 +593,9 @@ class VanillaDBBuilder:
         self.conn.execute("DELETE FROM vanilla_focuses")
         for fp in self._txt_files("common/national_focus"):
             parsed = parse_file(fp)
-            for key, value in parsed.data.items():
-                if key == "focus_tree" and isinstance(value, dict):
-                    tree_id = str(value.get("id", fp.stem))
-                    foci = value.get("focus", {})
-                    if isinstance(foci, dict):
-                        self._insert_focus(foci, tree_id, fp)
-                        count += 1
-                    elif isinstance(foci, list):
-                        for f in foci:
-                            if isinstance(f, dict):
-                                self._insert_focus(f, tree_id, fp)
-                                count += 1
+            for tree_id, focus in definitions.focuses(parsed.data, fp.stem):
+                self._insert_focus(focus, tree_id, fp)
+                count += 1
         self.conn.commit()
         return count
 
@@ -637,33 +629,26 @@ class VanillaDBBuilder:
         self.conn.execute("DELETE FROM vanilla_events")
         for fp in self._txt_files("events"):
             parsed = parse_file(fp)
-            for ns in parsed.namespaces:
-                for key, value in parsed.data.items():
-                    if key in ("country_event", "news_event", "state_event", 
-                               "unit_event", "decision_event"):
-                        # Handle both single dict and list of dicts (I-4 fix)
-                        events_list = value if isinstance(value, list) else [value]
-                        for event_val in events_list:
-                            if isinstance(event_val, dict) and "id" in event_val:
-                                eid = str(event_val["id"])
-                                self.conn.execute(
-                                    """INSERT OR REPLACE INTO vanilla_events
-                                       (id, namespace, type, title, description,
-                                        is_triggered_only, hide_window, file, raw)
-                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                                    (
-                                        eid,
-                                        ns,
-                                        key,
-                                        str(event_val.get("title", "")),
-                                        str(event_val.get("desc", "")),
-                                        1 if event_val.get("is_triggered_only") == "yes" else 0,
-                                        1 if event_val.get("hide_window") == "yes" else 0,
-                                        str(fp.relative_to(self.vanilla_path)),
-                                        json.dumps(event_val),
-                                    )
-                                )
-                                count += 1
+            for kind, event in definitions.events(parsed.data):
+                eid = str(event["id"])
+                self.conn.execute(
+                    """INSERT OR REPLACE INTO vanilla_events
+                       (id, namespace, type, title, description,
+                        is_triggered_only, hide_window, file, raw)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        eid,
+                        eid.rpartition(".")[0],
+                        kind,
+                        str(event.get("title", "")),
+                        str(event.get("desc", "")),
+                        int(event.get("is_triggered_only") == "yes"),
+                        int(event.get("hide_window") == "yes"),
+                        str(fp.relative_to(self.vanilla_path)),
+                        json.dumps(event),
+                    ),
+                )
+                count += 1
         self.conn.commit()
         return count
 
@@ -673,25 +658,22 @@ class VanillaDBBuilder:
         self.conn.execute("DELETE FROM vanilla_ideas")
         for fp in self._txt_files("common/ideas"):
             parsed = parse_file(fp)
-            for cat_key, cat_val in parsed.data.items():
-                if isinstance(cat_val, dict):
-                    for idea_key, idea_val in cat_val.items():
-                        if isinstance(idea_val, dict):
-                            self.conn.execute(
-                                """INSERT OR REPLACE INTO vanilla_ideas
-                                   (id, category, picture, slot, modifier, file, raw)
-                                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                                (
-                                    str(idea_key),
-                                    str(cat_key),
-                                    str(idea_val.get("picture", "")),
-                                    str(idea_val.get("slot", "")),
-                                    json.dumps(idea_val.get("modifier", {})),
-                                    str(fp.relative_to(self.vanilla_path)),
-                                    json.dumps(idea_val),
-                                )
-                            )
-                            count += 1
+            for category, key, idea in definitions.ideas(parsed.data):
+                self.conn.execute(
+                    """INSERT OR REPLACE INTO vanilla_ideas
+                       (id, category, picture, slot, modifier, file, raw)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        key,
+                        category,
+                        str(idea.get("picture", "")),
+                        str(idea.get("slot", "")),
+                        json.dumps(idea.get("modifier", {})),
+                        str(fp.relative_to(self.vanilla_path)),
+                        json.dumps(idea),
+                    ),
+                )
+                count += 1
         self.conn.commit()
         return count
 

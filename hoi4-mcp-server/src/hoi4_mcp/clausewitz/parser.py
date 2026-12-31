@@ -35,7 +35,7 @@ class ClausewitzTokenizer:
     """Tokenize Clausewitz script into a stream of tokens."""
 
     def __init__(self, text: str, source_name: str = "<string>"):
-        self.text = text
+        self.text = text.removeprefix("\ufeff")
         self.source = source_name
         self.pos = 0
         self.line = 1
@@ -225,18 +225,11 @@ class ClausewitzParser:
             if self._peek().type == "EQUALS":
                 self._advance()
                 value = self._parse_value()
-            elif self._peek().type in ("KEY", "STRING", "NUMBER", "LBRACE"):
-                # Implicit list — key followed by another value with no =
-                # This handles patterns like: prerequisite = { focus = A focus = B }
-                # which is actually key=value pairs, but also:
-                # add_ideas = { idea_1 idea_2 idea_3 }
-                value = self._parse_value()
-                # Actually the above pattern with `key value` without = means
-                # this is a list. We'll handle it differently.
-                # Re-parse: the key is actually a list element
-                result[key] = value
-                continue
+            elif self._peek().type == "LBRACE":
+                value = self._parse_block()
             else:
+                # A bare item can precede a named block, e.g. members limit = { ... }.
+                # Consuming "limit" here would close the parent at the wrong brace.
                 value = None
 
             # Store: if key already exists, convert to list
