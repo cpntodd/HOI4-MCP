@@ -200,13 +200,15 @@ class ModIndexer:
     def _index_decision_files(self, index: ModIndex) -> None:
         """Parse decision files and extract decision categories/keys."""
         for filepath in self._scan_txt_files("common/decisions"):
+            if "categories" in filepath.relative_to(self.mod_path / "common/decisions").parts[:-1]:
+                continue
             parsed = parse_file(filepath)
             index.files_indexed += 1
 
             for category_key, category_value in parsed.data.items():
                 if isinstance(category_value, dict):
                     for dec_key, dec_value in category_value.items():
-                        if isinstance(dec_value, dict) and "allowed" in dec_value:
+                        if isinstance(dec_value, dict):
                             index.decisions[str(dec_key)] = {
                                 "file": str(filepath.relative_to(self.mod_path)),
                                 "category": str(category_key),

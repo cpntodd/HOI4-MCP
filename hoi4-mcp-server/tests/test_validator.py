@@ -106,11 +106,17 @@ class TestClausewitzValidation:
     def test_country_event_with_state_trigger_warns(self):
         text = """country_event = {
     id = test.1
-    trigger = { controls_state = 123 }
+    trigger = { has_state_flag = demo }
     option = { name = test.1.a }
 }"""
         result = validate_clausewitz(text)
         assert any("state-scope" in w.message.lower() for w in result.warnings)
+
+    def test_country_trigger_and_focus_reference(self):
+        text = """country_event = {
+            trigger = { controls_state = 123 has_completed_focus = demo }
+        }"""
+        assert not validate_clausewitz(text).warnings
 
     def test_empty_text(self):
         result = validate_clausewitz("")
@@ -152,10 +158,12 @@ class TestYMLValidation:
         assert result.language == "english"
         assert result.entry_count > 0
 
-    def test_bom_produces_warning(self):
-        text = "\ufeffl_english:\n key1:0 \"Value\"\n"
+    def test_bom_and_optional_version(self):
+        text = '\ufeffl_english:\n key1:2 "Value"\n key2: "Text" # Comment\n'
         result = validate_localisation(text)
-        assert any("BOM" in w.message for w in result.warnings)
+        assert result.is_valid and not result.warnings
+        assert [entry.version for entry in result.entries] == [2, 0]
+        assert not validate_localisation('l_english:\n key:x "Value"').is_valid
 
     def test_missing_language_header(self):
         text = "key1:0 \"Value\"\n"

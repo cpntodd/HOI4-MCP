@@ -162,9 +162,10 @@ class ClausewitzTokenizer:
 class ClausewitzParser:
     """Parse Clausewitz token stream into nested Python dicts."""
 
-    def __init__(self, tokens: list[Token]):
+    def __init__(self, tokens: list[Token], *, recover_eof: bool = False):
         self.tokens = tokens
         self.idx = 0
+        self.recover_eof = recover_eof
 
     def _peek(self) -> Token:
         return self.tokens[self.idx] if self.idx < len(self.tokens) else self.tokens[-1]
@@ -212,6 +213,11 @@ class ClausewitzParser:
         result: dict[str, Any] = {}
 
         while self._peek().type not in ("RBRACE", "EOF"):
+            if self._peek().type == "LBRACE":
+                # Doctrine milestones and other ordered lists of anonymous blocks.
+                # Consume the whole item or its closing brace would end the parent.
+                result.setdefault("__anonymous__", []).append(self._parse_block())
+                continue
             # Read key (or bare value in a list context)
             key_tok = self._peek()
             if key_tok.type in ("KEY", "STRING", "NUMBER"):
@@ -242,7 +248,8 @@ class ClausewitzParser:
             else:
                 result[key] = value
 
-        self._expect("RBRACE")
+        if not (self.recover_eof and self._peek().type == "EOF"):
+            self._expect("RBRACE")
         return result
 
     def parse(self) -> dict[str, Any]:
@@ -297,7 +304,7 @@ class ParsedFile:
     tokens: list[Token] = field(default_factory=list)
 
 
-def parse_file(filepath: Path) -> ParsedFile:
+def parse_file(filepath: Path, *, recover_eof: bool = False) -> ParsedFile:
     """Parse a single Clausewitz .txt file and return structured data."""
     try:
         text = filepath.read_text(encoding="utf-8")
@@ -337,7 +344,9 @@ def parse_file(filepath: Path) -> ParsedFile:
         ))
 
     # Parse
-    parser = ClausewitzParser(tokens)
+    # Opt-in recovery preserves earlier definitions in a truncated source.
+    # The original bracket errors above are still reported to the caller.
+    parser = ClausewitzParser(tokens, recover_eof=recover_eof)
     try:
         data = parser.parse()
     except SyntaxError as e:

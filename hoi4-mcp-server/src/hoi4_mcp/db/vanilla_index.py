@@ -14,13 +14,42 @@ from typing import Any
 
 from ..clausewitz import definitions
 from ..clausewitz.parser import parse_file
+from ..game_docs import game_version, modifiers, read_docs, snapshot
 
+# Type -> (folder under common/, optional container). These definitions keep
+# their own namespaces. For example a doctrine track is not a technology.
+SCRIPT_TYPES: dict[str, tuple[str, str | None]] = {
+    "grand_doctrine": ("doctrines/grand_doctrines", None),
+    "subdoctrine": ("doctrines/subdoctrines", None),
+    "doctrine_track": ("doctrines/tracks", None),
+    "faction_template": ("factions/templates", None),
+    "faction_goal": ("factions/goals", None),
+    "faction_rule": ("factions/rules", None),
+    "special_project": ("special_projects/projects", None),
+    "raid": ("raids", "types"),
+    "building": ("buildings", "buildings"),
+    "resource": ("resources", "resources"),
+}
 
 # ---------------------------------------------------------------------------
 # Database schema
 # ---------------------------------------------------------------------------
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS index_metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vanilla_definitions (
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    file TEXT NOT NULL,
+    raw TEXT NOT NULL,
+    source_errors TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
+);
+
 CREATE TABLE IF NOT EXISTS vanilla_focuses (
     id TEXT PRIMARY KEY,
     tree_id TEXT,
@@ -760,21 +789,29 @@ class VanillaDBBuilder:
         return count
 
     def index_modifiers(self) -> int:
-        """Load known vanilla modifiers from the built-in reference."""
+        """Prefer installed definitions, falling back for games without Markdown."""
+        entries = {key: entry["documentation"] for key, entry in modifiers(read_docs(self.vanilla_path))}
+        self.modifier_source = "game_documentation" if entries else "builtin_fallback"
+        if not entries:
+            entries = dict(VANILLA_MODIFIERS)
+        for fp in self._txt_files("common/modifier_definitions"):
+            for key, definition in parse_file(fp).data.items():
+                if isinstance(definition, dict):
+                    entries.setdefault(str(key), json.dumps(definition))
         self.conn.execute("DELETE FROM vanilla_modifiers")
-        for key, desc in VANILLA_MODIFIERS.items():
-            self.conn.execute(
-                "INSERT OR REPLACE INTO vanilla_modifiers (key, description) VALUES (?, ?)",
-                (key, desc)
-            )
+        self.conn.executemany(
+            "INSERT INTO vanilla_modifiers (key, description) VALUES (?, ?)", entries.items()
+        )
         self.conn.commit()
-        return len(VANILLA_MODIFIERS)
+        return len(entries)
 
     def index_decisions(self) -> int:
         """Index all vanilla decisions."""
         count = 0
         self.conn.execute("DELETE FROM vanilla_decisions")
         for fp in self._txt_files("common/decisions"):
+            if "categories" in fp.relative_to(self.vanilla_path / "common/decisions").parts[:-1]:
+                continue
             parsed = parse_file(fp)
             for cat_key, cat_val in parsed.data.items():
                 if isinstance(cat_val, dict):
@@ -830,9 +867,35 @@ class VanillaDBBuilder:
         self.conn.commit()
         return count
 
+    def index_definitions(self) -> dict[str, int]:
+        """Store independent namespaces with file-level diagnostics on every row."""
+        self.conn.execute("DELETE FROM vanilla_definitions")
+        for kind, (folder, container) in SCRIPT_TYPES.items():
+            for path in self._txt_files("common/" + folder):
+                parsed = parse_file(path, recover_eof=True)
+                source = str(path.relative_to(self.vanilla_path))
+                errors = json.dumps([e.message for e in parsed.errors])
+                data = parsed.data.get(container) if container else parsed.data
+                for group in definitions.blocks(data):
+                    for key, value in group.items():
+                        if isinstance(value, dict):
+                            self.conn.execute(
+                                "INSERT OR REPLACE INTO vanilla_definitions VALUES (?, ?, ?, ?, ?)",
+                                (kind, key, source, json.dumps(value), errors),
+                            )
+        self.conn.commit()
+        return dict(self.conn.execute("SELECT kind, count(*) FROM vanilla_definitions GROUP BY kind"))
+
     def build_all(self) -> dict[str, int]:
         """Run all indexers. Returns counts per category."""
-        return {
+        version = game_version(self.vanilla_path)
+        docs = snapshot(read_docs(self.vanilla_path))
+        # Category indexers commit separately. An interrupted rebuild must not
+        # advertise a partially refreshed database as a matching game version.
+        self.conn.execute("INSERT OR REPLACE INTO index_metadata VALUES ('build', ?)",
+                          (json.dumps({"incomplete": True}),))
+        self.conn.commit()
+        counts = {
             "focuses": self.index_focuses(),
             "events": self.index_events(),
             "ideas": self.index_ideas(),
@@ -841,7 +904,16 @@ class VanillaDBBuilder:
             "technologies": self.index_technologies(),
             "countries": self.index_countries(),
             "modifiers": self.index_modifiers(),
+            **self.index_definitions(),
         }
+        if version != game_version(self.vanilla_path) or docs != snapshot(read_docs(self.vanilla_path)):
+            raise RuntimeError("The game changed during indexing. Rebuild after the update completes.")
+        build = {"indexed": version, "modifier_source": self.modifier_source,
+                 "script_types": list(SCRIPT_TYPES)}
+        with self.conn:
+            self.conn.executemany("INSERT OR REPLACE INTO index_metadata VALUES (?, ?)",
+                                  [("build", json.dumps(build)), ("docs", json.dumps(docs))])
+        return counts
 
     def close(self) -> None:
         self.conn.close()
@@ -900,6 +972,24 @@ class VanillaLookup:
         if row is None:
             return None
         return dict(row)
+
+    def lookup_definition(self, kind: str, key: str) -> dict[str, Any] | None:
+        """Look up a named script block and show any source parsing errors."""
+        row = self._ensure_connected().execute(
+            "SELECT * FROM vanilla_definitions WHERE kind = ? AND id = ?", (kind, key)
+        ).fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "raw": json.loads(row["raw"]),
+                "source_errors": json.loads(row["source_errors"])}
+
+    def search_definitions(self, kind: str, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._ensure_connected().execute(
+            "SELECT id, file, source_errors FROM vanilla_definitions "
+            "WHERE kind = ? AND instr(lower(id), lower(?)) > 0 ORDER BY id LIMIT ?",
+            (kind, query, limit),
+        )
+        return [{**dict(row), "source_errors": json.loads(row["source_errors"])} for row in rows]
 
     def lookup_technology(self, tech_key: str) -> dict[str, Any] | None:
         """Look up a vanilla technology by key."""

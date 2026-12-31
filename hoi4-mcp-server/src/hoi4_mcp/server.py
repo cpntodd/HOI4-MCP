@@ -11,8 +11,10 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import sqlite3
 import sys
 from importlib.metadata import version as pkg_version
 from pathlib import Path
@@ -59,7 +61,9 @@ from .tools.loop import (
 )
 from .assembly import build_agent_context, build_skill_registry_for_tool
 from .sessions import SessionStore, Session, SessionSummary
-from .db.vanilla_index import VanillaLookup, VanillaDBBuilder
+from .db.vanilla_index import SCRIPT_TYPES, VanillaLookup, VanillaDBBuilder
+from .db.compatibility import audit_index as run_audit, index_status
+from .game_docs import lookup_script_doc as find_script_doc
 from .learning import (
     LearnedRulesDB,
     detect_recurring_patterns,
@@ -162,6 +166,14 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
         _hoi4_version = pkg_version("hoi4-mcp-server")
     except Exception:
         _hoi4_version = "0.0.0"
+    # Some MCP 1.x releases leave forward references unresolved on Python 3.10.
+    try:
+        from mcp.server.fastmcp.server import Settings
+    except ImportError:
+        pass
+    else:
+        if not getattr(Settings, "__pydantic_complete__", True):
+            Settings.model_rebuild()
     server = FastMCP("hoi4-modding-server")
     # FastMCP does not expose version; set it on the underlying MCPServer
     # so the MCP initialize handshake reports the HOI4-MCP version, not
@@ -658,6 +670,41 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
             text=json.dumps(response, indent=2, default=str)
         )]
 
+    @server.tool()
+    async def lookup_script_doc(name: str, kind: str = "") -> list[TextContent]:
+        """Look up installed game documentation, including scopes, examples and source lines.
+
+        Supply an exact name. Optional kind: effects, triggers, modifiers, dynamic_variables,
+        console_commands, loc_formatter, loc_objects, ai_strategy or script_collection_operator.
+        A missing entry does not prove a script token is invalid.
+        """
+        try:
+            if not config.vanilla_path:
+                raise ValueError("Game path is not configured.")
+            result = find_script_doc(config.vanilla_path, name, kind)
+            return [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
+        except (OSError, ValueError) as exc:
+            return [TextContent(type="text", text=_structured_error(
+                "DOC_LOOKUP_FAILED", str(exc), "Check --vanilla-path, the documentation folder and kind."
+            ))]
+
+    @server.tool()
+    async def audit_index(limit: int = 12) -> list[TextContent]:
+        """Compare game and index builds, reference changes, and unique focus and event IDs.
+
+        Run before reindexing to see changes. This is read-only and does not verify DLC or
+        runtime semantics. Limit controls examples per category (1-100).
+        """
+        try:
+            if not config.vanilla_path:
+                raise ValueError("Game path is not configured.")
+            report = await asyncio.to_thread(run_audit, config.vanilla_path, config.vanilla_db_path, limit)
+            return [TextContent(type="text", text=json.dumps(report, ensure_ascii=False))]
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return [TextContent(type="text", text=_structured_error(
+                "AUDIT_FAILED", str(exc), "Check the game path and database built by index-vanilla."
+            ))]
+
     # -----------------------------------------------------------------------
     # Tool: lookup_vanilla
     # -----------------------------------------------------------------------
@@ -673,20 +720,24 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
         Requires the vanilla database to be built first (run 'index-vanilla').
 
         Args:
-            query_type: One of 'focus', 'event', 'idea', 'decision', 'character', 'technology', 'country', 'modifier'.
+            query_type: focus, event, idea, decision, character, technology, country, modifier,
+                grand_doctrine, subdoctrine, doctrine_track, faction_template, faction_goal,
+                faction_rule, special_project, raid, building or resource.
             query: Exact ID to look up (e.g., 'GER_danzig_or_war').
             search: Substring search across IDs (e.g., 'danzig' to find all matching focuses).
         """
-        try:
-            lookup = _get_vanilla_lookup()
-        except FileNotFoundError as e:
-            return [TextContent(
-                type="text",
-                text=json.dumps({
-                    "error": str(e),
-                    "help": "Run: index-vanilla --vanilla-path /path/to/hoi4/install"
-                }, indent=2)
-            )]
+        status = index_status(config.vanilla_path, config.vanilla_db_path)
+        if status["status"] in {"missing", "unreadable", "incomplete"}:
+            return [TextContent(type="text", text=_structured_error(
+                "INDEX_UNAVAILABLE", status["warning"], "Run index-vanilla --vanilla-path /path/to/game"
+            ))]
+        lookup = _get_vanilla_lookup()
+        supported = status.pop("script_types", [])
+        if query_type in SCRIPT_TYPES and query_type not in supported:
+            return [TextContent(type="text", text=_structured_error(
+                "REINDEX_REQUIRED", "This index predates the requested script type.",
+                "Run index-vanilla for the current game."
+            ))]
 
         # Search mode
         if search:
@@ -703,14 +754,16 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
                 results = lookup.search_characters(search)
             elif query_type == "modifier":
                 results = lookup.search_modifiers(search)
+            elif query_type in SCRIPT_TYPES:
+                results = lookup.search_definitions(query_type, search)
             else:
-                return [TextContent(
-                    type="text",
-                    text=f"Error: Search not supported for type '{query_type}'. Use 'focus', 'event', 'idea', 'decision', 'character', or 'modifier'."
-                )]
+                return [TextContent(type="text", text=_structured_error(
+                    "UNSUPPORTED_SEARCH", f"Search not supported for '{query_type}'.",
+                    "Use an exact query for country and technology."
+                ))]
             return [TextContent(
                 type="text",
-                text=json.dumps({"search": search, "type": query_type, "results": results}, indent=2)
+                text=json.dumps({"search": search, "type": query_type, "results": results, "index": status}, indent=2)
             )]
 
         # Exact lookup mode
@@ -737,11 +790,12 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
             result = lookup.lookup_country(query)
         elif query_type == "modifier":
             result = lookup.lookup_modifier(query)
+        elif query_type in SCRIPT_TYPES:
+            result = lookup.lookup_definition(query_type, query)
         else:
-            return [TextContent(
-                type="text",
-                text=f"Error: Unknown query_type '{query_type}'. Use 'focus', 'event', 'idea', 'decision', 'character', 'technology', 'country', or 'modifier'."
-            )]
+            return [TextContent(type="text", text=_structured_error(
+                "UNKNOWN_QUERY_TYPE", f"Unknown query_type '{query_type}'.", "See lookup_vanilla help."
+            ))]
 
         if result is None:
             return [TextContent(
@@ -750,13 +804,14 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
                     "found": False,
                     "query": query,
                     "type": query_type,
-                    "message": f"No vanilla {query_type} found with ID '{query}'."
+                    "index": status,
+                    "message": f"No indexed {query_type} found with ID '{query}'."
                 }, indent=2)
             )]
 
         return [TextContent(
             type="text",
-            text=json.dumps({"found": True, "type": query_type, "data": result}, indent=2, default=str)
+            text=json.dumps({"found": True, "type": query_type, "index": status, "data": result}, indent=2, default=str)
         )]
 
     # -----------------------------------------------------------------------
@@ -1674,6 +1729,7 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
             "python_full_version": sys.version,
             "mod_path": str(_state["mod_path"]) if _state["mod_path"] else None,
             "vanilla_db_path": str(config.vanilla_db_path) if config.vanilla_db_path else None,
+            "index": index_status(config.vanilla_path, config.vanilla_db_path),
             "has_mod": _has_mod(),
         }
         return [TextContent(type="text", text=json.dumps(info, indent=2))]
@@ -1729,7 +1785,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--vanilla-path",
-        help="Path to the vanilla HOI4 game install (for database building).",
+        help="Path to the game installation for script docs, build checks and indexing.",
         default=os.environ.get("HOI4_VANILLA_PATH", None),
     )
     parser.add_argument(
@@ -1778,11 +1834,11 @@ def main() -> None:
     # Build vanilla DB if requested
     if args.build_vanilla_db and args.vanilla_path:
         db_path = args.vanilla_db or str(Path.home() / ".hoi4_mcp" / "vanilla.db")
-        print(f"Building vanilla database from: {args.vanilla_path}")
+        print(f"Building vanilla database from: {args.vanilla_path}", file=sys.stderr)
         builder = VanillaDBBuilder(args.vanilla_path, db_path)
         counts = builder.build_all()
         builder.close()
-        print(f"Done. Indexed: {counts}")
+        print(f"Done. Indexed: {counts}", file=sys.stderr)
 
     config = ServerConfig(
         mod_path=args.mod_path,
@@ -1792,8 +1848,8 @@ def main() -> None:
     )
 
     if not config.has_mod:
-        print("Warning: No --mod-path provided and no mod auto-detected. Mod-specific tools will be unavailable.")
-        print("Set HOI4_MOD_PATH environment variable, pass --mod-path, or use --auto-detect-mod.")
+        print("Warning: No mod configured. Mod-specific tools will be unavailable.", file=sys.stderr)
+        print("Set HOI4_MOD_PATH, pass --mod-path, or use --auto-detect-mod.", file=sys.stderr)
 
     run_server(config)
 
