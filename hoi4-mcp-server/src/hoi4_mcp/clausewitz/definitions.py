@@ -22,6 +22,28 @@ def blocks(value: Any) -> Iterator[Block]:
                 yield item
 
 
+def members(value: Any) -> Iterator[tuple[str, Block]]:
+    """Yield named child blocks, even when a container or key occurs repeatedly."""
+    for group in blocks(value):
+        for key, entries in group.items():
+            if key != "__anonymous__":
+                for entry in blocks(entries):
+                    yield key, entry
+
+
+def decisions(data: Block) -> Iterator[tuple[str, str, Block]]:
+    """Decision files may reopen the same category several times."""
+    for category, group in members(data):
+        for key, entry in members(group):
+            yield category, key, entry
+
+
+def roles(character: Block) -> list[str]:
+    kinds = ("country_leader", "advisor", "corps_commander", "field_marshal",
+             "navy_leader", "scientist", "operative")
+    return [kind for kind in kinds if kind in character]
+
+
 def events(data: Block) -> Iterator[tuple[str, Block]]:
     """Visit event definitions once, independent of the file's namespace declarations."""
     for kind, value in data.items():
@@ -34,10 +56,11 @@ def events(data: Block) -> Iterator[tuple[str, Block]]:
 def focuses(data: Block, default_tree: str) -> Iterator[tuple[str, Block]]:
     """Use the block kind as the grouping key for standalone shared and joint focuses."""
     for tree in blocks(data.get("focus_tree")):
-        for focus in blocks(tree.get("focus")):
-            if focus.get("id"):
-                yield str(tree.get("id", default_tree)), focus
-    for kind in ("shared_focus", "joint_focus"):
+        for kind in ("focus", "shared_focus", "joint_focus"):
+            for focus in blocks(tree.get(kind)):
+                if focus.get("id"):
+                    yield str(tree.get("id", default_tree)), focus
+    for kind in ("focus", "shared_focus", "joint_focus"):
         for focus in blocks(data.get(kind)):
             if focus.get("id"):
                 yield kind, focus
@@ -46,8 +69,6 @@ def focuses(data: Block, default_tree: str) -> Iterator[tuple[str, Block]]:
 def ideas(data: Block) -> Iterator[tuple[str, str, Block]]:
     """Read ideas = { category = { id = { ... } } } and bare categories."""
     for wrapper in blocks(data.get("ideas", data)):
-        for category, value in wrapper.items():
-            for group in blocks(value):
-                for key, entry in group.items():
-                    for idea in blocks(entry):
-                        yield category, key, idea
+        for category, group in members(wrapper):
+            for key, idea in members(group):
+                yield category, key, idea

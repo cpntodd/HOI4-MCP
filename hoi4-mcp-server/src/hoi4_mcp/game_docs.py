@@ -71,18 +71,36 @@ def _parse_docs(files: tuple[tuple[str, Path, int, int], ...]) -> Sections:
                 continue
             end = headings[pos + 1][0] if pos + 1 < len(headings) else len(lines)
             body = "\n".join(lines[i + 1:end]).strip()
-            sections[kind, name.casefold()] = {
+            entry = {
                 "name": name, "kind": kind, "file": str(path), "line": i + 1,
                 "documentation": body,
             }
+            key = kind, name.casefold()
+            # Identical headings can describe different sets of parameter values.
+            if key in sections:
+                sections[key].setdefault("variants", []).append(entry)
+            else:
+                sections[key] = entry
     return sections
+
+
+def _variants(entry: Section) -> Iterator[Section]:
+    if "variants" not in entry:
+        yield entry
+        return
+    yield {k: v for k, v in entry.items() if k != "variants"}
+    yield from entry["variants"]
 
 
 def modifiers(sections: Sections) -> Iterator[tuple[str, Section]]:
     """Expand the game's parameterized keys only for its listed Modified types."""
-    for (kind, _), entry in sections.items():
-        if kind != "modifiers":
-            continue
+    for (kind, _), group in sections.items():
+        if kind == "modifiers":
+            yield from _expand_modifiers(group)
+
+
+def _expand_modifiers(group: Section) -> Iterator[tuple[str, Section]]:
+    for entry in _variants(group):
         template = entry["name"]
         if "<" not in template:
             yield template, entry
@@ -105,7 +123,7 @@ def lookup_script_doc(game: Path, name: str, kind: str = "") -> dict[str, Any]:
     if not name or (kind and kind not in SOURCES):
         raise ValueError("Supply a name and optionally one of: " + ", ".join(SOURCES))
     keys = [k for k in sections if not kind or k[0] == kind]
-    matches = [sections[k] for k in keys if k[1] == name]
+    matches = [v for k in keys if k[1] == name for v in _variants(sections[k])]
     if kind in ("", "modifiers") and ("modifiers", name) not in sections:
         matches.extend(entry for key, entry in modifiers(sections)
                        if key.casefold() == name and "template" in entry)
@@ -121,7 +139,7 @@ def snapshot(sections: Sections) -> Snapshot:
     """Store hashes of section bodies. Ignore line numbers and formatting changes."""
     result: Snapshot = {}
     for (kind, name), entry in sections.items():
-        body = " ".join(entry["documentation"].split())
+        body = "\n".join(" ".join(v["documentation"].split()) for v in _variants(entry))
         result.setdefault(kind, {})[name] = hashlib.sha256(body.encode()).hexdigest()
     return result
 

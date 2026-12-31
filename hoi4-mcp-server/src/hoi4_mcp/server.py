@@ -295,6 +295,7 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
                     "decisions": len(index.get("decisions", {})),
                     "ideas": len(index.get("ideas", {})),
                     "characters": len(index.get("characters", {})),
+                    "technologies": len(index.get("technologies", {})),
                     "scripted_effects": len(index.get("scripted_effects", {})),
                     "scripted_triggers": len(index.get("scripted_triggers", {})),
                     "on_actions": len(index.get("on_actions", {})),
@@ -346,6 +347,7 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
                 "decisions": len(index.get("decisions", {})),
                 "ideas": len(index.get("ideas", {})),
                 "characters": len(index.get("characters", {})),
+                "technologies": len(index.get("technologies", {})),
                 "scripted_effects": len(index.get("scripted_effects", {})),
                 "scripted_triggers": len(index.get("scripted_triggers", {})),
                 "on_actions": len(index.get("on_actions", {})),
@@ -454,7 +456,7 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
 
         Args:
             id_value: The exact ID string to check (e.g., 'mymod.1', 'my_focus_name').
-            id_type: Scope to search — 'event', 'focus', 'decision', 'idea', 'character', or 'any'.
+            id_type: Scope to search — 'event', 'focus', 'decision', 'idea', 'character', 'technology' or 'any'.
         """
         if not _has_mod():
             return [TextContent(
@@ -690,7 +692,7 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
 
     @server.tool()
     async def audit_index(limit: int = 12) -> list[TextContent]:
-        """Compare game and index builds, reference changes, and unique focus and event IDs.
+        """Compare game and index builds, documentation and IDs across all vanilla categories.
 
         Run before reindexing to see changes. This is read-only and does not verify DLC or
         runtime semantics. Limit controls examples per category (1-100).
@@ -752,6 +754,10 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
                 results = lookup.search_decisions(search)
             elif query_type == "character":
                 results = lookup.search_characters(search)
+            elif query_type == "technology":
+                results = lookup.search_technologies(search)
+            elif query_type == "country":
+                results = lookup.search_countries(search)
             elif query_type == "modifier":
                 results = lookup.search_modifiers(search)
             elif query_type in SCRIPT_TYPES:
@@ -759,7 +765,7 @@ def create_hoi4_server(config: ServerConfig) -> FastMCP:
             else:
                 return [TextContent(type="text", text=_structured_error(
                     "UNSUPPORTED_SEARCH", f"Search not supported for '{query_type}'.",
-                    "Use an exact query for country and technology."
+                    "See lookup_vanilla for supported types."
                 ))]
             return [TextContent(
                 type="text",

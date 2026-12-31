@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..clausewitz import definitions
-from ..clausewitz.parser import parse_file
+from ..clausewitz.parser import ParsedFile, parse_file
 
 
 # ---------------------------------------------------------------------------
@@ -147,11 +147,17 @@ class ModIndexer:
             return []
         return sorted(full_path.rglob("*.yml"))
 
+    def _parse(self, filepath: Path, index: ModIndex) -> ParsedFile:
+        parsed = parse_file(filepath, recover_eof=True)
+        index.files_indexed += 1
+        for err in parsed.errors:
+            index.errors.append(f"{filepath.relative_to(self.mod_path)}:{err.line}: {err.message}")
+        return parsed
+
     def _index_event_files(self, index: ModIndex) -> None:
         """Parse all event files and extract event IDs and namespaces."""
         for filepath in self._scan_txt_files("events"):
-            parsed = parse_file(filepath)
-            index.files_indexed += 1
+            parsed = self._parse(filepath, index)
 
             # Extract namespaces
             for ns in parsed.namespaces:
@@ -167,15 +173,10 @@ class ModIndexer:
                     "hide_window": event.get("hide_window") == "yes",
                 }
 
-            if parsed.errors:
-                for err in parsed.errors:
-                    index.errors.append(f"{filepath.name}:{err.line}: {err.message}")
-
     def _index_focus_files(self, index: ModIndex) -> None:
         """Parse focus tree files and extract focus IDs."""
         for filepath in self._scan_txt_files("common/national_focus"):
-            parsed = parse_file(filepath)
-            index.files_indexed += 1
+            parsed = self._parse(filepath, index)
 
             relative_path = str(filepath.relative_to(self.mod_path))
             for tree in definitions.blocks(parsed.data.get("focus_tree")):
@@ -193,34 +194,25 @@ class ModIndexer:
                     "mutually_exclusive": focus.get("mutually_exclusive", {}),
                 }
 
-            if parsed.errors:
-                for err in parsed.errors:
-                    index.errors.append(f"{filepath.name}:{err.line}: {err.message}")
-
     def _index_decision_files(self, index: ModIndex) -> None:
         """Parse decision files and extract decision categories/keys."""
         for filepath in self._scan_txt_files("common/decisions"):
             if "categories" in filepath.relative_to(self.mod_path / "common/decisions").parts[:-1]:
                 continue
-            parsed = parse_file(filepath)
-            index.files_indexed += 1
+            parsed = self._parse(filepath, index)
 
-            for category_key, category_value in parsed.data.items():
-                if isinstance(category_value, dict):
-                    for dec_key, dec_value in category_value.items():
-                        if isinstance(dec_value, dict):
-                            index.decisions[str(dec_key)] = {
-                                "file": str(filepath.relative_to(self.mod_path)),
-                                "category": str(category_key),
-                                "icon": str(dec_value.get("icon", "")),
-                                "cost": dec_value.get("cost", 0),
-                            }
+            for category, key, entry in definitions.decisions(parsed.data):
+                index.decisions[key] = {
+                    "file": str(filepath.relative_to(self.mod_path)),
+                    "category": category,
+                    "icon": str(entry.get("icon", "")),
+                    "cost": entry.get("cost", 0),
+                }
 
     def _index_idea_files(self, index: ModIndex) -> None:
         """Parse idea files and extract spirit/advisor keys."""
         for filepath in self._scan_txt_files("common/ideas"):
-            parsed = parse_file(filepath)
-            index.files_indexed += 1
+            parsed = self._parse(filepath, index)
 
             for category, key, idea in definitions.ideas(parsed.data):
                 entry = {
@@ -235,33 +227,32 @@ class ModIndexer:
     def _index_character_files(self, index: ModIndex) -> None:
         """Parse character files and extract character IDs."""
         for filepath in self._scan_txt_files("common/characters"):
-            parsed = parse_file(filepath)
-            index.files_indexed += 1
+            parsed = self._parse(filepath, index)
 
-            if "characters" in parsed.data:
-                chars = parsed.data["characters"]
-                if isinstance(chars, dict):
-                    for char_id, char_data in chars.items():
-                        roles = []
-                        if isinstance(char_data, dict):
-                            if "country_leader" in char_data:
-                                roles.append("country_leader")
-                            if "advisor" in char_data:
-                                roles.append("advisor")
-                            if "corps_commander" in char_data:
-                                roles.append("corps_commander")
-                            index.characters[str(char_id)] = {
-                                "file": str(filepath.relative_to(self.mod_path)),
-                                "roles": roles,
-                                "name": str(char_data.get("name", "")),
-                            }
+            for key, character in definitions.members(parsed.data.get("characters")):
+                index.characters[key] = {
+                    "file": str(filepath.relative_to(self.mod_path)),
+                    "roles": definitions.roles(character),
+                    "name": str(character.get("name", "")),
+                }
+
+    def _index_technology_files(self, index: ModIndex) -> None:
+        for filepath in self._scan_txt_files("common/technologies"):
+            parsed = self._parse(filepath, index)
+            for key, tech in definitions.members(parsed.data.get("technologies")):
+                index.technologies[key] = {
+                    "file": str(filepath.relative_to(self.mod_path)),
+                    "category": tech.get("categories", tech.get("folder", {})),
+                    "start_year": tech.get("start_year"),
+                    "research_cost": tech.get("research_cost"),
+                    "path": tech.get("path", []),
+                }
 
     def _index_scripted_files(self, index: ModIndex) -> None:
         """Parse scripted effects and triggers files."""
         # Scripted effects
         for filepath in self._scan_txt_files("common/scripted_effects"):
-            parsed = parse_file(filepath)
-            index.files_indexed += 1
+            parsed = self._parse(filepath, index)
             for key in parsed.data:
                 if key not in ("add_namespace",):
                     index.scripted_effects[str(key)] = {
@@ -270,8 +261,7 @@ class ModIndexer:
 
         # Scripted triggers
         for filepath in self._scan_txt_files("common/scripted_triggers"):
-            parsed = parse_file(filepath)
-            index.files_indexed += 1
+            parsed = self._parse(filepath, index)
             for key in parsed.data:
                 if key not in ("add_namespace",):
                     index.scripted_triggers[str(key)] = {
@@ -281,15 +271,9 @@ class ModIndexer:
     def _index_on_actions(self, index: ModIndex) -> None:
         """Parse on_action files."""
         for filepath in self._scan_txt_files("common/on_actions"):
-            parsed = parse_file(filepath)
-            index.files_indexed += 1
-            if "on_actions" in parsed.data:
-                oa = parsed.data["on_actions"]
-                if isinstance(oa, dict):
-                    for action_name in oa:
-                        index.on_actions[str(action_name)] = {
-                            "file": str(filepath.relative_to(self.mod_path)),
-                        }
+            parsed = self._parse(filepath, index)
+            for name, _ in definitions.members(parsed.data.get("on_actions")):
+                index.on_actions[name] = {"file": str(filepath.relative_to(self.mod_path))}
 
     def _index_localisation(self, index: ModIndex) -> None:
         """Extract all localisation keys from YML files (I-2: recursive scan)."""
@@ -305,8 +289,9 @@ class ModIndexer:
         # Recursively scan all .yml files under localisation/ (all languages)
         for filepath in sorted(loc_root.rglob("*.yml")):
             try:
-                text = filepath.read_text(encoding="utf-8")
-            except Exception:
+                text = filepath.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeError) as exc:
+                index.errors.append(f"{filepath.relative_to(self.mod_path)}: {exc}")
                 continue
             index.files_indexed += 1
             for line in text.split("\n"):
@@ -317,8 +302,7 @@ class ModIndexer:
     def _index_scripted_guis(self, index: ModIndex) -> None:
         """Index scripted GUI files — unwraps scripted_gui = { ... } outer container."""
         for filepath in self._scan_txt_files("common/scripted_guis"):
-            parsed = parse_file(filepath)
-            index.files_indexed += 1
+            parsed = self._parse(filepath, index)
 
             # 1. Extract the wrapper, handling both dict (standard) and list (duplicate keys)
             wrapper = parsed.data.get("scripted_gui")
@@ -354,12 +338,13 @@ class ModIndexer:
     def _index_scripted_localisation(self, index: ModIndex) -> None:
         """Index scripted localisation files (I-1)."""
         for filepath in self._scan_txt_files("common/scripted_localisation"):
-            parsed = parse_file(filepath)
-            index.files_indexed += 1
-            for loc_key, loc_data in parsed.data.items():
-                index.scripted_localisation[str(loc_key)] = {
-                    "file": str(filepath.relative_to(self.mod_path)),
-                }
+            parsed = self._parse(filepath, index)
+            for key, entry in definitions.members(parsed.data):
+                name = entry.get("name") if key == "defined_text" else key
+                if name:
+                    index.scripted_localisation[str(name)] = {
+                        "file": str(filepath.relative_to(self.mod_path)),
+                    }
 
     def build_index(self) -> ModIndex:
         """Build a complete index of the mod."""
@@ -374,6 +359,7 @@ class ModIndexer:
             self._index_decision_files,
             self._index_idea_files,
             self._index_character_files,
+            self._index_technology_files,
             self._index_scripted_files,
             self._index_on_actions,
             self._index_localisation,
