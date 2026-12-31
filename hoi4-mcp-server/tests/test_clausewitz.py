@@ -79,7 +79,8 @@ class TestTokenizer:
     def test_bom_handled(self):
         t = ClausewitzTokenizer("\ufeffkey = value")  # BOM
         tokens = t.tokenize()
-        assert len(tokens) > 1
+        assert tokens[0].value == "key"
+        assert tokens[0].col == 1
 
     def test_escaped_quotes_in_string(self):
         t = ClausewitzTokenizer(r'desc = "He said \"hello\""')

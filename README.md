@@ -31,7 +31,7 @@ This repository includes:
 * reusable HOI4 agent instructions, skills, and audit checklists;
 * a persistent rule database for corrections and project conventions.
 
-The server currently exposes **19 tools** and **2 MCP resources**. The tool count is verified by CI — see `tests/test_tool_counts.py`.
+The server currently exposes **21 tools** and **2 MCP resources**. The tool count is verified by CI — see `tests/test_tool_counts.py`.
 
 ---
 
@@ -56,6 +56,8 @@ The index can be returned as a summary, filtered by category, or refreshed after
 ### Vanilla game lookup
 
 `lookup_vanilla` queries a local SQLite database built from the installed copy of Hearts of Iron IV.
+
+The server reads installed game documentation and supports additional script types tested with HOI4 1.20.2.1. Set the server's `--vanilla-path` to the same installation you indexed. Run `audit_index` after a game update, before rebuilding the database, to compare documentation and IDs across all 18 vanilla categories against your previous build. See [Vanilla Reference](docs/USAGE.md#vanilla-reference) for coverage.
 
 The database can be used to verify exact IDs and inspect vanilla focuses, events, decisions, ideas, characters, technologies, countries, and modifiers. This reduces avoidable mistakes such as citing a plausible but nonexistent vanilla focus or modifier.
 
@@ -138,6 +140,8 @@ All project data remains local unless the connected assistant or editor sends to
 | Tool                    | Purpose                                                    |
 | ----------------------- | ---------------------------------------------------------- |
 | `lookup_vanilla`        | Query exact vanilla game data from the local SQLite index. |
+| `lookup_script_doc`     | Read the installed game's reference, scopes and examples. |
+| `audit_index`           | Compare builds, documentation changes and unique IDs across all 18 vanilla categories. |
 | `generate_province_rgb` | Find an unused province color from `definition.csv`.       |
 
 ### Skills and learned rules
@@ -264,6 +268,8 @@ A workspace-level VS Code configuration can be placed in `.vscode/mcp.json`:
         "hoi4_mcp.server",
         "--mod-path",
         "/absolute/path/to/your/mod",
+        "--vanilla-path",
+        "/absolute/path/to/Hearts of Iron IV",
         "--vanilla-db",
         "/absolute/path/to/.hoi4_mcp/vanilla.db"
       ]

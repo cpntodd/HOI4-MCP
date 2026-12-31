@@ -123,7 +123,11 @@ def validate_clausewitz(text: str, source: str = "<string>") -> ValidationResult
         ))
 
     # Detect 'completion_reward' missing from focus
-    if "focus =" in text_lower and "completion_reward" not in text_lower:
+    if "completion_reward" not in text_lower and any(
+        tok.type == "KEY" and tok.value.lower() in {"focus", "shared_focus", "joint_focus"}
+        and tokens[i + 1].type == "EQUALS" and tokens[i + 2].type == "LBRACE"
+        for i, tok in enumerate(tokens[:-2])
+    ):
         warnings.append(ParseError(
             0, 0,
             "Focus definition found but no 'completion_reward' block — "
@@ -134,7 +138,7 @@ def validate_clausewitz(text: str, source: str = "<string>") -> ValidationResult
     # Detect potential scope issues: country_event with state triggers
     if "country_event" in text_lower:
         state_triggers = [
-            "state_population", "has_state_flag", "controls_state",
+            "state_population", "has_state_flag",
             "is_owned_by", "is_controlled_by"
         ]
         for st in state_triggers:
@@ -180,8 +184,8 @@ class YMLValidationResult:
     entries: list[YMLEntry] = field(default_factory=list)
 
 
-# Pattern for a valid localisation line:  KEY:0 "value"
-_LOC_PATTERN = re.compile(r'^(\s+)([A-Za-z0-9_.-]+):(\d+)\s+"(.*)"\s*$')
+# The version number is optional. A comment may follow the closing quote.
+_LOC_PATTERN = re.compile(r'^(\s+)([A-Za-z0-9_.-]+):(\d*)\s+"(.*)"\s*(?:#.*)?$')
 _HEADER_PATTERN = re.compile(r'^\s*l_(\w+):\s*$')
 
 
@@ -190,7 +194,7 @@ def validate_localisation(text: str, source: str = "<string>") -> YMLValidationR
 
     Checks:
     - First line is l_<language>: header
-    - All entries have correct format: KEY:0 "value"
+    - Entries use KEY:0 "value" or KEY: "value"
     - No tabs (only spaces for indentation)
     - UTF-8 encoding (no BOM issues)
     
@@ -206,11 +210,8 @@ def validate_localisation(text: str, source: str = "<string>") -> YMLValidationR
     entries: list[YMLEntry] = []
     language = "unknown"
 
-    lines = text.split("\n")
-
-    # Check BOM
-    if text and text[0] == "\ufeff":
-        warnings.append(ParseError(1, 0, "File contains UTF-8 BOM — should be UTF-8 without BOM", source))
+    # HOI4 localisation files use UTF-8 BOM. Snippets may already be decoded.
+    lines = text.removeprefix("\ufeff").split("\n")
 
     # Check first line for language header
     if lines:
@@ -251,7 +252,7 @@ def validate_localisation(text: str, source: str = "<string>") -> YMLValidationR
                 ))
             entries.append(YMLEntry(
                 key=key,
-                version=int(version),
+                version=int(version or 0),
                 value=value,
                 line=line_no,
             ))
@@ -270,7 +271,7 @@ def validate_localisation(text: str, source: str = "<string>") -> YMLValidationR
     # Check for common issues
     for entry in entries:
         # Unescaped quotes inside value
-        if entry.value.count('"') > 0:
+        if '"' in re.sub(r"\\.", "", entry.value):
             warnings.append(ParseError(
                 entry.line, 0,
                 f"Value for '{entry.key}' contains unescaped quote — use backslash to escape",

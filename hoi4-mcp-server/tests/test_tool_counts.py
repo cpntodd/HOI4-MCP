@@ -15,7 +15,7 @@ from hoi4_mcp.server import create_hoi4_server, ServerConfig
 # Keep this constant in sync with the number of @server.tool() decorators
 # in src/hoi4_mcp/server.py.  Run this test to detect drift.
 # ---------------------------------------------------------------------------
-EXPECTED_TOOL_COUNT = 19
+EXPECTED_TOOL_COUNT = 21
 
 
 def test_tool_count_matches_documented():

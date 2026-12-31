@@ -8,18 +8,71 @@ Usage as script: python -m hoi4_mcp.db.vanilla_index --vanilla-path /path/to/hoi
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
-from ..clausewitz.parser import parse_file
+from ..clausewitz import definitions
+from ..clausewitz.parser import ParsedFile, parse_file
+from ..game_docs import game_version, modifiers, read_docs, snapshot
 
+INDEX_FORMAT = 2
+
+
+def _numeric(value: Any, default: int | float) -> int | float:
+    if isinstance(value, list):
+        value = value[0] if value else default
+    try:
+        return type(default)(value)
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def _scalar(value: Any) -> Any:
+    """Retain scripted values and repeated fields that SQLite cannot bind directly."""
+    return json.dumps(value) if isinstance(value, (dict, list)) else value
+
+
+# Type -> (folder under common/, optional container). These definitions keep
+# their own namespaces. For example a doctrine track is not a technology.
+SCRIPT_TYPES: dict[str, tuple[str, str | None]] = {
+    "grand_doctrine": ("doctrines/grand_doctrines", None),
+    "subdoctrine": ("doctrines/subdoctrines", None),
+    "doctrine_track": ("doctrines/tracks", None),
+    "faction_template": ("factions/templates", None),
+    "faction_goal": ("factions/goals", None),
+    "faction_rule": ("factions/rules", None),
+    "special_project": ("special_projects/projects", None),
+    "raid": ("raids", "types"),
+    "building": ("buildings", "buildings"),
+    "resource": ("resources", "resources"),
+}
 
 # ---------------------------------------------------------------------------
 # Database schema
 # ---------------------------------------------------------------------------
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS index_metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS index_source_errors (
+    file TEXT PRIMARY KEY,
+    errors TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vanilla_definitions (
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    file TEXT NOT NULL,
+    raw TEXT NOT NULL,
+    source_errors TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
+);
+
 CREATE TABLE IF NOT EXISTS vanilla_focuses (
     id TEXT PRIMARY KEY,
     tree_id TEXT,
@@ -586,24 +639,27 @@ class VanillaDBBuilder:
         full = self.vanilla_path / subdir
         return sorted(full.rglob("*.txt")) if full.exists() else []
 
+    def _parse(self, path: Path) -> ParsedFile:
+        """Keep readable definitions and record file-level diagnostics for lookups."""
+        parsed = parse_file(path, recover_eof=True)
+        rel = str(path.relative_to(self.vanilla_path))
+        if parsed.errors:
+            errors = [f"{error.line}: {error.message}" for error in parsed.errors]
+            self.conn.execute("INSERT OR REPLACE INTO index_source_errors VALUES (?, ?)",
+                              (rel, json.dumps(errors)))
+        else:
+            self.conn.execute("DELETE FROM index_source_errors WHERE file = ?", (rel,))
+        return parsed
+
     def index_focuses(self) -> int:
         """Index all vanilla focus trees."""
         count = 0
         self.conn.execute("DELETE FROM vanilla_focuses")
         for fp in self._txt_files("common/national_focus"):
-            parsed = parse_file(fp)
-            for key, value in parsed.data.items():
-                if key == "focus_tree" and isinstance(value, dict):
-                    tree_id = str(value.get("id", fp.stem))
-                    foci = value.get("focus", {})
-                    if isinstance(foci, dict):
-                        self._insert_focus(foci, tree_id, fp)
-                        count += 1
-                    elif isinstance(foci, list):
-                        for f in foci:
-                            if isinstance(f, dict):
-                                self._insert_focus(f, tree_id, fp)
-                                count += 1
+            parsed = self._parse(fp)
+            for tree_id, focus in definitions.focuses(parsed.data, fp.stem):
+                self._insert_focus(focus, tree_id, fp)
+                count += 1
         self.conn.commit()
         return count
 
@@ -620,8 +676,8 @@ class VanillaDBBuilder:
                 fid,
                 tree_id,
                 str(focus_data.get("icon", "")),
-                focus_data.get("x", 0),
-                focus_data.get("y", 0),
+                _scalar(focus_data.get("x", 0)),
+                _scalar(focus_data.get("y", 0)),
                 json.dumps(focus_data.get("prerequisite", {})),
                 json.dumps(focus_data.get("mutually_exclusive", {})),
                 json.dumps(focus_data.get("available", {})),
@@ -636,34 +692,27 @@ class VanillaDBBuilder:
         count = 0
         self.conn.execute("DELETE FROM vanilla_events")
         for fp in self._txt_files("events"):
-            parsed = parse_file(fp)
-            for ns in parsed.namespaces:
-                for key, value in parsed.data.items():
-                    if key in ("country_event", "news_event", "state_event", 
-                               "unit_event", "decision_event"):
-                        # Handle both single dict and list of dicts (I-4 fix)
-                        events_list = value if isinstance(value, list) else [value]
-                        for event_val in events_list:
-                            if isinstance(event_val, dict) and "id" in event_val:
-                                eid = str(event_val["id"])
-                                self.conn.execute(
-                                    """INSERT OR REPLACE INTO vanilla_events
-                                       (id, namespace, type, title, description,
-                                        is_triggered_only, hide_window, file, raw)
-                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                                    (
-                                        eid,
-                                        ns,
-                                        key,
-                                        str(event_val.get("title", "")),
-                                        str(event_val.get("desc", "")),
-                                        1 if event_val.get("is_triggered_only") == "yes" else 0,
-                                        1 if event_val.get("hide_window") == "yes" else 0,
-                                        str(fp.relative_to(self.vanilla_path)),
-                                        json.dumps(event_val),
-                                    )
-                                )
-                                count += 1
+            parsed = self._parse(fp)
+            for kind, event in definitions.events(parsed.data):
+                eid = str(event["id"])
+                self.conn.execute(
+                    """INSERT OR REPLACE INTO vanilla_events
+                       (id, namespace, type, title, description,
+                        is_triggered_only, hide_window, file, raw)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        eid,
+                        eid.rpartition(".")[0],
+                        kind,
+                        str(event.get("title", "")),
+                        str(event.get("desc", "")),
+                        int(event.get("is_triggered_only") == "yes"),
+                        int(event.get("hide_window") == "yes"),
+                        str(fp.relative_to(self.vanilla_path)),
+                        json.dumps(event),
+                    ),
+                )
+                count += 1
         self.conn.commit()
         return count
 
@@ -672,26 +721,23 @@ class VanillaDBBuilder:
         count = 0
         self.conn.execute("DELETE FROM vanilla_ideas")
         for fp in self._txt_files("common/ideas"):
-            parsed = parse_file(fp)
-            for cat_key, cat_val in parsed.data.items():
-                if isinstance(cat_val, dict):
-                    for idea_key, idea_val in cat_val.items():
-                        if isinstance(idea_val, dict):
-                            self.conn.execute(
-                                """INSERT OR REPLACE INTO vanilla_ideas
-                                   (id, category, picture, slot, modifier, file, raw)
-                                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                                (
-                                    str(idea_key),
-                                    str(cat_key),
-                                    str(idea_val.get("picture", "")),
-                                    str(idea_val.get("slot", "")),
-                                    json.dumps(idea_val.get("modifier", {})),
-                                    str(fp.relative_to(self.vanilla_path)),
-                                    json.dumps(idea_val),
-                                )
-                            )
-                            count += 1
+            parsed = self._parse(fp)
+            for category, key, idea in definitions.ideas(parsed.data):
+                self.conn.execute(
+                    """INSERT OR REPLACE INTO vanilla_ideas
+                       (id, category, picture, slot, modifier, file, raw)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        key,
+                        category,
+                        str(idea.get("picture", "")),
+                        str(idea.get("slot", "")),
+                        json.dumps(idea.get("modifier", {})),
+                        str(fp.relative_to(self.vanilla_path)),
+                        json.dumps(idea),
+                    ),
+                )
+                count += 1
         self.conn.commit()
         return count
 
@@ -700,55 +746,23 @@ class VanillaDBBuilder:
         count = 0
         self.conn.execute("DELETE FROM vanilla_technologies")
         for fp in self._txt_files("common/technologies"):
-            parsed = parse_file(fp)
-            if "technologies" in parsed.data:
-                techs = parsed.data["technologies"]
-                if isinstance(techs, dict):
-                    for tech_key, tech_val in techs.items():
-                        if isinstance(tech_val, dict):
-                            # Safely extract fields — parser may produce lists for duplicate keys
-                            def _safe_str(val: Any, default: str = "") -> str:
-                                if isinstance(val, list):
-                                    val = val[0] if val else default
-                                return str(val) if val is not None else default
-                            def _safe_int(val: Any, default: int = 0) -> int:
-                                if isinstance(val, list):
-                                    val = val[0] if val else default
-                                try:
-                                    return int(val)
-                                except (ValueError, TypeError):
-                                    return default
-                            def _safe_float(val: Any, default: float = 0.0) -> float:
-                                if isinstance(val, list):
-                                    val = val[0] if val else default
-                                try:
-                                    return float(val)
-                                except (ValueError, TypeError):
-                                    return default
-                            def _safe_json(val: Any) -> str:
-                                if isinstance(val, list):
-                                    val = val[0] if val else {}
-                                try:
-                                    return json.dumps(val)
-                                except Exception:
-                                    return "{}"
-
-                            self.conn.execute(
-                                """INSERT OR REPLACE INTO vanilla_technologies
-                                   (id, category, start_year, research_cost,
-                                    prerequisites, file, raw)
-                                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                                (
-                                    str(tech_key),
-                                    _safe_json(tech_val.get("categories", tech_val.get("folder", {}))),
-                                    _safe_int(tech_val.get("start_year"), 1936),
-                                    _safe_float(tech_val.get("research_cost"), 0.0),
-                                    _safe_json(tech_val.get("prerequisites", {})),
-                                    str(fp.relative_to(self.vanilla_path)),
-                                    _safe_json(tech_val),
-                                )
-                            )
-                            count += 1
+            parsed = self._parse(fp)
+            for key, tech in definitions.members(parsed.data.get("technologies")):
+                self.conn.execute(
+                    """INSERT OR REPLACE INTO vanilla_technologies
+                       (id, category, start_year, research_cost, prerequisites, file, raw)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        key,
+                        json.dumps(tech.get("categories", tech.get("folder", {}))),
+                        _numeric(tech.get("start_year"), 1936),
+                        _numeric(tech.get("research_cost"), 0.0),
+                        json.dumps(tech.get("prerequisites", {})),
+                        str(fp.relative_to(self.vanilla_path)),
+                        json.dumps(tech),
+                    ),
+                )
+                count += 1
         self.conn.commit()
         return count
 
@@ -757,61 +771,59 @@ class VanillaDBBuilder:
         count = 0
         self.conn.execute("DELETE FROM vanilla_countries")
         for fp in self._txt_files("history/countries"):
-            parsed = parse_file(fp)
-            # Extract tag from filename: "TAG - name.txt"
-            tag = fp.stem.split(" - ")[0].strip().upper()
-            if len(tag) == 3:
-                self.conn.execute(
-                    """INSERT OR REPLACE INTO vanilla_countries
-                       (tag, file, capital, ruling_party, raw)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (
-                        tag,
-                        str(fp.relative_to(self.vanilla_path)),
-                        parsed.data.get("capital", 0),
-                        str(parsed.data.get("set_politics", {}).get("ruling_party", "") if isinstance(parsed.data.get("set_politics"), dict) else ""),
-                        json.dumps(parsed.data),
-                    )
-                )
-                count += 1
+            # Vanilla uses inconsistent spacing around the hyphen in some filenames.
+            match = re.fullmatch(r"([A-Za-z0-9]{3})(?:\s*-.*)?", fp.stem.strip())
+            if not match:
+                continue
+            tag = match[1].upper()
+            data = self._parse(fp).data
+            parties = [p["ruling_party"] for p in definitions.blocks(data.get("set_politics"))
+                       if "ruling_party" in p]
+            self.conn.execute(
+                """INSERT OR REPLACE INTO vanilla_countries
+                   (tag, file, capital, ruling_party, raw)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (tag, str(fp.relative_to(self.vanilla_path)), _scalar(data.get("capital", 0)),
+                 str(parties[-1]) if parties else "", json.dumps(data)),
+            )
+            count += 1
         self.conn.commit()
         return count
 
     def index_modifiers(self) -> int:
-        """Load known vanilla modifiers from the built-in reference."""
+        """Prefer installed definitions, falling back for games without Markdown."""
+        entries = {key: entry["documentation"] for key, entry in modifiers(read_docs(self.vanilla_path))}
+        self.modifier_source = "game_documentation" if entries else "builtin_fallback"
+        if not entries:
+            entries = dict(VANILLA_MODIFIERS)
+        for fp in self._txt_files("common/modifier_definitions"):
+            for key, definition in definitions.members(self._parse(fp).data):
+                entries.setdefault(str(key), json.dumps(definition))
         self.conn.execute("DELETE FROM vanilla_modifiers")
-        for key, desc in VANILLA_MODIFIERS.items():
-            self.conn.execute(
-                "INSERT OR REPLACE INTO vanilla_modifiers (key, description) VALUES (?, ?)",
-                (key, desc)
-            )
+        self.conn.executemany(
+            "INSERT INTO vanilla_modifiers (key, description) VALUES (?, ?)", entries.items()
+        )
         self.conn.commit()
-        return len(VANILLA_MODIFIERS)
+        return len(entries)
 
     def index_decisions(self) -> int:
         """Index all vanilla decisions."""
         count = 0
         self.conn.execute("DELETE FROM vanilla_decisions")
         for fp in self._txt_files("common/decisions"):
-            parsed = parse_file(fp)
-            for cat_key, cat_val in parsed.data.items():
-                if isinstance(cat_val, dict):
-                    for dec_key, dec_val in cat_val.items():
-                        if isinstance(dec_val, dict):
-                            self.conn.execute(
-                                """INSERT OR REPLACE INTO vanilla_decisions
-                                   (id, category, icon, cost, file, raw)
-                                   VALUES (?, ?, ?, ?, ?, ?)""",
-                                (
-                                    str(dec_key),
-                                    str(cat_key),
-                                    str(dec_val.get("icon", "")),
-                                    dec_val.get("cost", 0),
-                                    str(fp.relative_to(self.vanilla_path)),
-                                    json.dumps(dec_val),
-                                )
-                            )
-                            count += 1
+            if "categories" in fp.relative_to(self.vanilla_path / "common/decisions").parts[:-1]:
+                continue
+            parsed = self._parse(fp)
+            for category, key, decision in definitions.decisions(parsed.data):
+                self.conn.execute(
+                    """INSERT OR REPLACE INTO vanilla_decisions
+                       (id, category, icon, cost, file, raw)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (key, category, str(decision.get("icon", "")),
+                     _scalar(decision.get("cost", 0)), str(fp.relative_to(self.vanilla_path)),
+                     json.dumps(decision)),
+                )
+                count += 1
         self.conn.commit()
         return count
 
@@ -820,37 +832,47 @@ class VanillaDBBuilder:
         count = 0
         self.conn.execute("DELETE FROM vanilla_characters")
         for fp in self._txt_files("common/characters"):
-            parsed = parse_file(fp)
-            char_data = parsed.data.get("characters", {})
-            if isinstance(char_data, dict):
-                for char_id, char_val in char_data.items():
-                    if isinstance(char_val, dict):
-                        roles = []
-                        if "country_leader" in char_val:
-                            roles.append("country_leader")
-                        if "advisor" in char_val:
-                            roles.append("advisor")
-                        if "corps_commander" in char_val:
-                            roles.append("corps_commander")
-                        self.conn.execute(
-                            """INSERT OR REPLACE INTO vanilla_characters
-                               (id, name, roles, file, raw)
-                               VALUES (?, ?, ?, ?, ?)""",
-                            (
-                                str(char_id),
-                                str(char_val.get("name", "")),
-                                json.dumps(roles),
-                                str(fp.relative_to(self.vanilla_path)),
-                                json.dumps(char_val),
-                            )
-                        )
-                        count += 1
+            parsed = self._parse(fp)
+            for key, character in definitions.members(parsed.data.get("characters")):
+                self.conn.execute(
+                    """INSERT OR REPLACE INTO vanilla_characters
+                       (id, name, roles, file, raw)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (key, str(character.get("name", "")), json.dumps(definitions.roles(character)),
+                     str(fp.relative_to(self.vanilla_path)), json.dumps(character)),
+                )
+                count += 1
         self.conn.commit()
         return count
 
+    def index_definitions(self) -> dict[str, int]:
+        """Store independent namespaces with file-level diagnostics on every row."""
+        self.conn.execute("DELETE FROM vanilla_definitions")
+        for kind, (folder, container) in SCRIPT_TYPES.items():
+            for path in self._txt_files("common/" + folder):
+                parsed = self._parse(path)
+                source = str(path.relative_to(self.vanilla_path))
+                errors = json.dumps([e.message for e in parsed.errors])
+                data = parsed.data.get(container) if container else parsed.data
+                for key, value in definitions.members(data):
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO vanilla_definitions VALUES (?, ?, ?, ?, ?)",
+                        (kind, key, source, json.dumps(value), errors),
+                    )
+        self.conn.commit()
+        return dict(self.conn.execute("SELECT kind, count(*) FROM vanilla_definitions GROUP BY kind"))
+
     def build_all(self) -> dict[str, int]:
         """Run all indexers. Returns counts per category."""
-        return {
+        version = game_version(self.vanilla_path)
+        docs = snapshot(read_docs(self.vanilla_path))
+        # Category indexers commit separately. An interrupted rebuild must not
+        # advertise a partially refreshed database as a matching game version.
+        self.conn.execute("INSERT OR REPLACE INTO index_metadata VALUES ('build', ?)",
+                          (json.dumps({"incomplete": True}),))
+        self.conn.commit()
+        self.conn.execute("DELETE FROM index_source_errors")
+        counts = {
             "focuses": self.index_focuses(),
             "events": self.index_events(),
             "ideas": self.index_ideas(),
@@ -859,7 +881,22 @@ class VanillaDBBuilder:
             "technologies": self.index_technologies(),
             "countries": self.index_countries(),
             "modifiers": self.index_modifiers(),
+            **self.index_definitions(),
         }
+        if version != game_version(self.vanilla_path) or docs != snapshot(read_docs(self.vanilla_path)):
+            raise RuntimeError("The game changed during indexing. Rebuild after the update completes.")
+        # Multiple definitions may resolve to one database key.
+        for table in counts:
+            if table not in SCRIPT_TYPES:
+                counts[table] = self.conn.execute(f"SELECT COUNT(*) FROM vanilla_{table}").fetchone()[0]
+        warnings = self.conn.execute("SELECT COUNT(*) FROM index_source_errors").fetchone()[0]
+        build = {"indexed": version, "index_format": INDEX_FORMAT, "source_files_with_errors": warnings,
+                 "modifier_source": self.modifier_source,
+                 "script_types": list(SCRIPT_TYPES)}
+        with self.conn:
+            self.conn.executemany("INSERT OR REPLACE INTO index_metadata VALUES (?, ?)",
+                                  [("build", json.dumps(build)), ("docs", json.dumps(docs))])
+        return counts
 
     def close(self) -> None:
         self.conn.close()
@@ -889,6 +926,19 @@ class VanillaLookup:
             self.conn.row_factory = sqlite3.Row
         return self.conn
 
+    def _with_diagnostics(self, row: sqlite3.Row) -> dict[str, Any]:
+        record = dict(row)
+        conn = self._ensure_connected()
+        if "file" in record and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='index_source_errors'"
+        ).fetchone():
+            problem = conn.execute(
+                "SELECT errors FROM index_source_errors WHERE file=?", (record["file"],)
+            ).fetchone()
+            if problem:
+                record["source_errors"] = json.loads(problem[0])
+        return record
+
     def lookup_focus(self, focus_id: str) -> dict[str, Any] | None:
         """Look up a vanilla focus by ID."""
         conn = self._ensure_connected()
@@ -897,7 +947,7 @@ class VanillaLookup:
         ).fetchone()
         if row is None:
             return None
-        return dict(row)
+        return self._with_diagnostics(row)
 
     def lookup_event(self, event_id: str) -> dict[str, Any] | None:
         """Look up a vanilla event by ID (e.g., 'germany.1')."""
@@ -907,7 +957,7 @@ class VanillaLookup:
         ).fetchone()
         if row is None:
             return None
-        return dict(row)
+        return self._with_diagnostics(row)
 
     def lookup_idea(self, idea_key: str) -> dict[str, Any] | None:
         """Look up a vanilla idea/spirit/advisor by key."""
@@ -917,7 +967,25 @@ class VanillaLookup:
         ).fetchone()
         if row is None:
             return None
-        return dict(row)
+        return self._with_diagnostics(row)
+
+    def lookup_definition(self, kind: str, key: str) -> dict[str, Any] | None:
+        """Look up a named script block and show any source parsing errors."""
+        row = self._ensure_connected().execute(
+            "SELECT * FROM vanilla_definitions WHERE kind = ? AND id = ?", (kind, key)
+        ).fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "raw": json.loads(row["raw"]),
+                "source_errors": json.loads(row["source_errors"])}
+
+    def search_definitions(self, kind: str, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._ensure_connected().execute(
+            "SELECT id, file, source_errors FROM vanilla_definitions "
+            "WHERE kind = ? AND instr(lower(id), lower(?)) > 0 ORDER BY id LIMIT ?",
+            (kind, query, limit),
+        )
+        return [{**dict(row), "source_errors": json.loads(row["source_errors"])} for row in rows]
 
     def lookup_technology(self, tech_key: str) -> dict[str, Any] | None:
         """Look up a vanilla technology by key."""
@@ -927,7 +995,19 @@ class VanillaLookup:
         ).fetchone()
         if row is None:
             return None
-        return dict(row)
+        record = self._with_diagnostics(row)
+        # A path points *to* another tech. Keep these links distinct from
+        # explicit prerequisites and scripted allow conditions.
+        record["leads_to"] = []
+        record["linked_from"] = []
+        for source, raw in conn.execute("SELECT id, raw FROM vanilla_technologies ORDER BY id"):
+            for path in definitions.blocks(json.loads(raw).get("path")):
+                target = path.get("leads_to_tech")
+                if source == tech_key and target:
+                    record["leads_to"].append(target)
+                if target == tech_key:
+                    record["linked_from"].append(source)
+        return record
 
     def lookup_country(self, tag: str) -> dict[str, Any] | None:
         """Look up a vanilla country by tag."""
@@ -937,7 +1017,7 @@ class VanillaLookup:
         ).fetchone()
         if row is None:
             return None
-        return dict(row)
+        return self._with_diagnostics(row)
 
     def lookup_modifier(self, modifier_key: str) -> dict[str, Any] | None:
         """Look up a known vanilla modifier by key."""
@@ -947,7 +1027,7 @@ class VanillaLookup:
         ).fetchone()
         if row is None:
             return None
-        return dict(row)
+        return self._with_diagnostics(row)
 
     def lookup_decision(self, decision_key: str) -> dict[str, Any] | None:
         """Look up a vanilla decision by key."""
@@ -957,7 +1037,7 @@ class VanillaLookup:
         ).fetchone()
         if row is None:
             return None
-        return dict(row)
+        return self._with_diagnostics(row)
 
     def lookup_character(self, character_id: str) -> dict[str, Any] | None:
         """Look up a vanilla character by ID."""
@@ -967,34 +1047,49 @@ class VanillaLookup:
         ).fetchone()
         if row is None:
             return None
-        return dict(row)
+        return self._with_diagnostics(row)
+
+    def search_technologies(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._ensure_connected().execute(
+            "SELECT id, start_year, file FROM vanilla_technologies "
+            "WHERE instr(lower(id), lower(?)) > 0 ORDER BY id LIMIT ?", (query, limit)
+        )
+        return [self._with_diagnostics(r) for r in rows]
+
+    def search_countries(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._ensure_connected().execute(
+            "SELECT tag, capital, ruling_party, file FROM vanilla_countries "
+            "WHERE instr(lower(tag), lower(?)) > 0 OR instr(lower(file), lower(?)) > 0 "
+            "ORDER BY tag LIMIT ?", (query, query, limit)
+        )
+        return [self._with_diagnostics(r) for r in rows]
 
     def search_focuses(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         """Search focus IDs by substring."""
         conn = self._ensure_connected()
         rows = conn.execute(
-            "SELECT id, tree_id, icon, file FROM vanilla_focuses WHERE id LIKE ? LIMIT ?",
-            (f"%{query}%", limit)
+            "SELECT id, tree_id, icon, file FROM vanilla_focuses WHERE instr(lower(id), lower(?)) > 0 LIMIT ?",
+            (query, limit)
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._with_diagnostics(r) for r in rows]
 
     def search_events(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         """Search event IDs by substring."""
         conn = self._ensure_connected()
         rows = conn.execute(
-            "SELECT id, namespace, type, title, file FROM vanilla_events WHERE id LIKE ? LIMIT ?",
-            (f"%{query}%", limit)
+            "SELECT id, namespace, type, title, file FROM vanilla_events WHERE instr(lower(id), lower(?)) > 0 LIMIT ?",
+            (query, limit)
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._with_diagnostics(r) for r in rows]
 
     def search_ideas(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         """Search idea keys by substring."""
         conn = self._ensure_connected()
         rows = conn.execute(
-            "SELECT id, category, slot, picture, file FROM vanilla_ideas WHERE id LIKE ? LIMIT ?",
-            (f"%{query}%", limit)
+            "SELECT id, category, slot, picture, file FROM vanilla_ideas WHERE instr(lower(id), lower(?)) > 0 LIMIT ?",
+            (query, limit)
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._with_diagnostics(r) for r in rows]
 
     def search_modifiers(self, query: str, limit: int = 50) -> list[dict[str, Any]]:
         """Search vanilla modifier keys and descriptions by substring.
@@ -1005,29 +1100,30 @@ class VanillaLookup:
         conn = self._ensure_connected()
         rows = conn.execute(
             "SELECT key, description FROM vanilla_modifiers "
-            "WHERE key LIKE ? OR description LIKE ? "
+            "WHERE instr(lower(key), lower(?)) > 0 OR instr(lower(description), lower(?)) > 0 "
             "ORDER BY key LIMIT ?",
-            (f"%{query}%", f"%{query}%", limit)
+            (query, query, limit)
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._with_diagnostics(r) for r in rows]
 
     def search_decisions(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         """Search decision keys by substring."""
         conn = self._ensure_connected()
         rows = conn.execute(
-            "SELECT id, category, icon, cost, file FROM vanilla_decisions WHERE id LIKE ? LIMIT ?",
-            (f"%{query}%", limit)
+            "SELECT id, category, icon, cost, file FROM vanilla_decisions WHERE instr(lower(id), lower(?)) > 0 LIMIT ?",
+            (query, limit)
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._with_diagnostics(r) for r in rows]
 
     def search_characters(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         """Search character IDs/names by substring."""
         conn = self._ensure_connected()
         rows = conn.execute(
-            "SELECT id, name, roles, file FROM vanilla_characters WHERE id LIKE ? OR name LIKE ? LIMIT ?",
-            (f"%{query}%", f"%{query}%", limit)
+            "SELECT id, name, roles, file FROM vanilla_characters "
+            "WHERE instr(lower(id), lower(?)) > 0 OR instr(lower(name), lower(?)) > 0 LIMIT ?",
+            (query, query, limit)
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._with_diagnostics(r) for r in rows]
 
     def close(self) -> None:
         if self.conn:
@@ -1059,8 +1155,11 @@ def main() -> None:
     print(f"Indexing vanilla HOI4 from: {args.vanilla_path}")
     builder = VanillaDBBuilder(args.vanilla_path, args.db_path)
     counts = builder.build_all()
+    warnings = builder.conn.execute("SELECT file, errors FROM index_source_errors").fetchall()
     builder.close()
 
+    for filename, messages in warnings:
+        print(f"Warning: {filename}: {' | '.join(json.loads(messages))}")
     print("\nIndexing complete:")
     for category, count in counts.items():
         print(f"  {category}: {count} entries")

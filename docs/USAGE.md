@@ -53,6 +53,22 @@ get_latest_errors(detect_recurring=true)
 | Tool | Purpose | Key Parameters |
 |------|---------|---------------|
 | `lookup_vanilla` | Exact vanilla game data | `query_type`, `query` (exact ID), `search` (substring) |
+| `lookup_script_doc` | Read live documentation with file and line references | `name`, optional `kind` |
+| `audit_index` | Compare installed files with the previous full index | `limit` (1–100 examples per category) |
+
+Set `--vanilla-path` or `HOI4_VANILLA_PATH` on the server. The game path must point to the directory containing `launcher-settings.json` and `common/`. Use the same database for the indexer (`--db-path`) and server (`--vanilla-db`).
+
+1. Build once with `index-vanilla --vanilla-path "/path/to/Hearts of Iron IV"`. A full build records the version, build string and hashes of documentation sections in your local database.
+2. After a patch, run `audit_index()` **before** rebuilding. It independently scans unique IDs in all 18 indexed categories and reports added, removed and changed documentation sections. Changes include edits to scopes and examples. Missing sources are reported separately. A documentation edit alone cannot establish a change in engine behavior.
+3. Rebuild and run the audit again. `get_server_info` and vanilla lookups show the version comparison. Older databases may show `unverified` (no build metadata) or `outdated` (different index format). Rebuild them even if the game version has stayed the same. A matching version cannot detect every local edit or validate individual fields, DLC or load order.
+
+The audit counts differences in unique IDs per category. `mismatches` sums missing and unexpected IDs. Check `unavailable` for categories the scanner could not verify. `source_errors` lists parse warnings from the last build, including incomplete files where the indexer recovered definitions. Matching IDs do not guarantee that each recovered field is complete.
+
+Search treats underscores and percent signs literally. Technology lookups include `leads_to` and `linked_from` based on the scripted paths. Check the raw conditions when deciding whether a technology is available. For mods, `check_id_exists` matches exact declarations, excluding comments and nested references.
+
+`lookup_script_doc` reads effects, triggers, modifiers, dynamic variables, console commands, localisation formatters and objects, AI strategies and collection operators. Modifier lookups use the game's listed parameter values and script definitions. Installations without modifier documentation use a built-in fallback flagged in the index status. Missing entries may still exist in the engine.
+
+Additional exact and substring queries accept `grand_doctrine`, `subdoctrine`, `doctrine_track`, `faction_template`, `faction_rule`, `faction_goal`, `special_project`, `raid`, `building` and `resource`. Check `source_errors` before relying on recovered data. An unfinished final block can leave the whole file flagged.
 
 **Example:**
 ```
@@ -60,7 +76,9 @@ lookup_vanilla(query_type="focus", search="danzig")
   →  Finds GER_danzig_or_war and all related focuses
 
 lookup_vanilla(query_type="modifier", query="army_attack_factor")
-  →  "Division attack percentage"
+lookup_vanilla(query_type="grand_doctrine", search="warfare")
+lookup_script_doc(name="controls_state", kind="triggers")
+audit_index(limit=5)
 ```
 
 ### Learning System
